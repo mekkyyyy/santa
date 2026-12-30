@@ -16,7 +16,7 @@ local XMAS_START_DELAY = 22.0 -- Xmas 確認から接近・攻撃開始までの
 
 -- ▼ 移動・浮遊・一定距離キープ設定（Anchorなし・壁抜け・Yubiwa方式）
 local MOVE_ENABLED_DEFAULT = true
-local MOVE_SPEED = 45.0
+local MOVE_SPEED = 17.0
 local FLOAT_HEIGHT = 4.0
 local MIN_FLOAT_HEIGHT = 0.0
 local MAX_FLOAT_HEIGHT = 40.0
