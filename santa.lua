@@ -1,7 +1,9 @@
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local Workspace = game:GetService("Workspace")
 
 local player = Players.LocalPlayer
 
@@ -12,21 +14,30 @@ local BOSS_DIFFICULTY = "Xmas:Easy"
 -- ▼ 試合開始（Xmas確認後）の待機設定
 local XMAS_START_DELAY = 22.0 -- Xmas 確認から接近・攻撃開始までの待機（秒）
 
--- ▼ 接近・浮遊設定（Xmas にかなり近づく）
-local MOVE_SPEED = 45        -- Xmas へ接近する速度（スタッド/秒）
-local FLOAT_HEIGHT = 4.0     -- 接近中に地面から浮く高さ（スタッド）
-local STOP_DISTANCE = 6.0    -- Xmas の何スタッド手前まで寄るか
-local APPROACH_OFFSET = 3.5  -- 目標位置の手前オフセット
-local ATTACK_RANGE = 16.0    -- MeleeSwing を許可する最大距離
+-- ▼ 移動・浮遊・一定距離キープ設定（Anchorなし・壁抜け・Yubiwa方式）
+local MOVE_ENABLED_DEFAULT = true
+local MOVE_SPEED = 45.0
+local FLOAT_HEIGHT = 4.0
+local MIN_FLOAT_HEIGHT = 0.0
+local MAX_FLOAT_HEIGHT = 40.0
+local FLOAT_HEIGHT_STEP = 1.0
+
+local KEEP_DISTANCE = 4.5           -- Xmas と保つ目標水平距離
+local MIN_KEEP_DISTANCE = 0.0
+local MAX_KEEP_DISTANCE = 60.0
+local KEEP_DISTANCE_STEP = 1.0
+local KEEP_DISTANCE_TOLERANCE = 1.5 -- この誤差範囲内なら停止してホバー維持
+local USE_VELOCITY_PUSH = true
 
 -- ▼ 狙い・攻撃・クールタイム設定
-local AIM_Y_OFFSET = 0.0         -- 狙う高さ補正（0で中心、マイナスで足元）
-local KATANA_COOLDOWN = 0.35     -- Katana 攻撃間隔（秒）
-local ATTACK_SETTLE_WAIT = 0.04  -- 着地・壁貫通解除してから斬るまでの短い待ち（秒）
+local ATTACK_RANGE = 16.0    -- MeleeSwing を許可する最大距離
+local AIM_Y_OFFSET = 0.0     -- 狙う高さ補正（0で中心、マイナスで足元）
+local KATANA_COOLDOWN = 0.35 -- Katana 攻撃間隔（秒）
 
--- ▼ 武器装備・必殺設定
+-- ▼ 武器装備・必殺（合わせ技）設定
 local EQUIP_RETRY_INTERVAL = 1.2
-local TAG_SKILL_COOLDOWN = 27.0
+local TAG_SKILL_FIRST_DELAY = 13.0 -- 最初の1回目だけ待つ秒数
+local TAG_SKILL_COOLDOWN = 27.0    -- 2回目以降のクールタイム
 
 -- ▼ 他人死亡の誤爆防止設定
 local DROP_IGNORE_AFTER_XMAS = 40.0    -- Xmas 出現からこの秒数未満の drop は無視
@@ -48,7 +59,11 @@ local QUEUE_RETRY_INTERVAL = 1.0
 local MAX_QUEUE_RETRIES = 5
 
 -- ▼ 状態管理
-local isAutoFarming = true
+local attackEnabled = true
+local moveEnabled = MOVE_ENABLED_DEFAULT
+local isGlobalPaused = false
+local destroyed = false
+
 local pausedForQueue = false
 local isQueueSequenceRunning = false
 local isConfirmingEnd = false
@@ -57,13 +72,14 @@ local matchStartTime = os.clock()
 local currentTarget = nil
 local trackedXmasRef = nil
 local xmasDetectedAt = nil
-local isPhaseMoving = false
-local savedCanCollide = {}
 
-local fixedGroundY = nil
+local isNoclipActive = false
+local savedCanCollide = {}
+local hoverForce = nil
+local hoverAttachment = nil
+local moveLinearVelocity = nil
+
 local lastAttackTime = -KATANA_COOLDOWN
-local isPreparingAttack = false
-local attackPrepStartTime = 0
 local swingToggle = false
 
 local lastEquipTime = 0
@@ -71,10 +87,23 @@ local matchStartEquipDone = false
 local lastArenaRef = nil
 
 local lastTagSkillTime = -TAG_SKILL_COOLDOWN
+local hasUsedFirstTagSkill = false
+local attackPhaseStartTime = nil
 local isCastingTagSkill = false
 
 local function getRemotesFolder()
 	return ReplicatedStorage:FindFirstChild("Remotes")
+end
+
+local function waitIfActive(seconds)
+	local elapsed = 0
+	while elapsed < seconds do
+		if destroyed or isGlobalPaused then
+			return false
+		end
+		elapsed += task.wait(0.05)
+	end
+	return not (destroyed or isGlobalPaused)
 end
 
 local function pressKeyOne()
@@ -129,7 +158,7 @@ local function equipTargetWeapon(char, hum)
 end
 
 local function ensureWeaponEquipped(char, hum, now, forceMatchStart)
-	if not char then
+	if not char or isGlobalPaused then
 		return
 	end
 	if forceMatchStart and not matchStartEquipDone then
@@ -169,12 +198,10 @@ local function isEnemyAlive(enemy)
 	if not enemy or not enemy.Parent then
 		return false
 	end
-
 	local hum = enemy:FindFirstChildOfClass("Humanoid")
 	if hum and hum.Health <= 0 then
 		return false
 	end
-
 	local hpAttr = enemy:GetAttribute("Health") or enemy:GetAttribute("HP") or enemy:GetAttribute("CurrentHP")
 	if typeof(hpAttr) == "number" and hpAttr <= 0 then
 		return false
@@ -182,12 +209,11 @@ local function isEnemyAlive(enemy)
 	if enemy:GetAttribute("Dead") == true or enemy:GetAttribute("IsDead") == true then
 		return false
 	end
-
 	return getEnemyPos(enemy) ~= nil
 end
 
 local function hasAnyXmasAlive()
-	local arenas = workspace:FindFirstChild("Arenas")
+	local arenas = Workspace:FindFirstChild("Arenas")
 	if not arenas then
 		return false
 	end
@@ -200,8 +226,12 @@ local function hasAnyXmasAlive()
 	return false
 end
 
+local function flatDistXZ(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
 local function findNearestXmas(myPos)
-	local arenas = workspace:FindFirstChild("Arenas")
+	local arenas = Workspace:FindFirstChild("Arenas")
 	if not arenas then
 		return nil, nil
 	end
@@ -215,7 +245,7 @@ local function findNearestXmas(myPos)
 		if xmas and isEnemyAlive(xmas) then
 			local pos = getEnemyPos(xmas)
 			if pos then
-				local d = (myPos - pos).Magnitude
+				local d = flatDistXZ(myPos, pos)
 				if d < bestDist then
 					bestDist = d
 					nearest = xmas
@@ -228,90 +258,113 @@ local function findNearestXmas(myPos)
 	return nearest, nearestArena
 end
 
--- 純粋な地面のY座標（+3.0なし）を返す
-local function getRawGroundYBelow(pos, character, fallbackY)
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	local ignoreList = {}
-	if character then
-		table.insert(ignoreList, character)
+-- ▼ Anchorなし浮遊・壁抜け（Yubiwaファームと同じ方式）
+local function clearHoverConstraints()
+	if moveLinearVelocity then
+		moveLinearVelocity:Destroy()
+		moveLinearVelocity = nil
 	end
-	local arenas = workspace:FindFirstChild("Arenas")
-	if arenas then
-		table.insert(ignoreList, arenas)
+	if hoverForce then
+		hoverForce:Destroy()
+		hoverForce = nil
 	end
-	params.FilterDescendantsInstances = ignoreList
-
-	local result = workspace:Raycast(Vector3.new(pos.X, pos.Y + 25, pos.Z), Vector3.new(0, -250, 0), params)
-	if result and result.Position then
-		return result.Position.Y
+	if hoverAttachment then
+		hoverAttachment:Destroy()
+		hoverAttachment = nil
 	end
-	return fallbackY or pos.Y
 end
 
-local function setNoclip(char, enabled)
+local function ensureHoverConstraints(char, root)
+	if not char or not root then
+		return
+	end
+	if hoverForce and hoverForce.Parent == root and hoverAttachment and hoverAttachment.Parent == root then
+		return
+	end
+	clearHoverConstraints()
+
+	local att = Instance.new("Attachment")
+	att.Name = "AutoHoverAttachment"
+	att.Parent = root
+
+	local vf = Instance.new("VectorForce")
+	vf.Name = "AutoHoverForce"
+	vf.Attachment0 = att
+	vf.ApplyAtCenterOfMass = true
+	vf.RelativeTo = Enum.ActuatorRelativeTo.World
+	vf.Parent = root
+
+	local lv = Instance.new("LinearVelocity")
+	lv.Name = "AutoHoverVelocity"
+	lv.Attachment0 = att
+	lv.RelativeTo = Enum.ActuatorRelativeTo.World
+	lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	lv.MaxForce = 1e5
+	lv.VectorVelocity = Vector3.zero
+	lv.Enabled = USE_VELOCITY_PUSH
+	lv.Parent = root
+
+	hoverAttachment = att
+	hoverForce = vf
+	moveLinearVelocity = lv
+
+	local totalMass = 0
+	for _, desc in ipairs(char:GetDescendants()) do
+		if desc:IsA("BasePart") and not desc.Massless then
+			totalMass += desc:GetMass()
+		end
+	end
+	vf.Force = Vector3.new(0, totalMass * Workspace.Gravity, 0)
+end
+
+local function applyNoclip(char, active)
 	if not char then
 		return
 	end
-	if enabled then
-		savedCanCollide = {}
-		for _, part in ipairs(char:GetDescendants()) do
-			if part:IsA("BasePart") then
-				savedCanCollide[part] = part.CanCollide
-				part.CanCollide = false
+	if active then
+		for _, desc in ipairs(char:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				if savedCanCollide[desc] == nil then
+					savedCanCollide[desc] = desc.CanCollide
+				end
+				if desc.CanCollide then
+					desc.CanCollide = false
+				end
 			end
 		end
 	else
-		for part, origCollide in pairs(savedCanCollide) do
-			if part and part.Parent then
-				part.CanCollide = origCollide
+		for part, orig in pairs(savedCanCollide) do
+			if part and part.Parent and part:IsA("BasePart") then
+				part.CanCollide = orig
 			end
 		end
-		savedCanCollide = {}
+		table.clear(savedCanCollide)
 	end
 end
 
-local function beginPhaseMove(char, hum, root)
-	if not root or isPhaseMoving then
-		return
-	end
-	isPhaseMoving = true
-	setNoclip(char, true)
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-	if hum then
-		hum.PlatformStand = true
-	end
-	root.Anchored = true
-end
-
-local function endPhaseMoveAndLand(char, hum, root, standY)
-	if not root then
-		return
-	end
-
-	if isPhaseMoving then
-		isPhaseMoving = false
-		if standY then
-			local lookCFrame = root.CFrame.Rotation
-			root.CFrame = CFrame.new(root.Position.X, standY, root.Position.Z) * lookCFrame
-		end
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-		root.Anchored = false
-		if hum then
-			hum.PlatformStand = false
-		end
-		setNoclip(char, false)
-	else
-		if root.Anchored then
+local function setMoveState(char, hum, root, active)
+	if active then
+		isNoclipActive = true
+		if root then
 			root.Anchored = false
+			ensureHoverConstraints(char, root)
+		end
+		if hum then
+			hum.PlatformStand = true
+		end
+		applyNoclip(char, true)
+	else
+		isNoclipActive = false
+		clearHoverConstraints()
+		if root then
+			root.Anchored = false
+			root.AssemblyAngularVelocity = Vector3.zero
 		end
 		if hum and hum.PlatformStand then
 			hum.PlatformStand = false
 		end
 		if next(savedCanCollide) ~= nil then
-			setNoclip(char, false)
+			applyNoclip(char, false)
 		end
 	end
 end
@@ -329,10 +382,9 @@ local function fireKatanaSwing(root, targetPos)
 	local swingKey = swingToggle and "A" or "B"
 	local charge = 0.14059318886651606
 
-	local ok = pcall(function()
+	return pcall(function()
 		meleeSwing:FireServer(swingKey, charge, swingCFrame)
 	end)
-	return ok
 end
 
 local function tryCastTagSkill()
@@ -346,6 +398,7 @@ local function tryCastTagSkill()
 	end
 
 	isCastingTagSkill = true
+	hasUsedFirstTagSkill = true
 	lastTagSkillTime = os.clock()
 
 	task.spawn(function()
@@ -354,7 +407,7 @@ local function tryCastTagSkill()
 		end)
 		task.wait(0.12)
 		for _ = 1, 3 do
-			if pausedForQueue then
+			if destroyed or isGlobalPaused or pausedForQueue then
 				break
 			end
 			pcall(function()
@@ -377,6 +430,9 @@ local function isSuccessResponse(ok, res)
 end
 
 local function invokeQueueOnce(argsList)
+	if destroyed or isGlobalPaused then
+		return false, "paused"
+	end
 	local remotes = getRemotesFolder()
 	local queueRequest = remotes and remotes:FindFirstChild("QueueRequest")
 	if not queueRequest then
@@ -396,9 +452,11 @@ local function invokeQueueOnce(argsList)
 	return false, "invalid_class"
 end
 
--- boss("Xmas:Easy") と rematch を 0.7秒ごとに交互に送り、どちらか成功したら次へ
 local function invokeBossOrRematchAlternating()
 	for i = 1, ALTERNATE_MAX_TRIES do
+		if destroyed or isGlobalPaused then
+			return false
+		end
 		local isBossTurn = (i % 2 == 1)
 		local label = isBossTurn and ("boss, " .. BOSS_DIFFICULTY) or "rematch"
 		local args = isBossTurn and { "boss", BOSS_DIFFICULTY } or { "rematch" }
@@ -412,7 +470,9 @@ local function invokeBossOrRematchAlternating()
 		end
 
 		if i < ALTERNATE_MAX_TRIES then
-			task.wait(ALTERNATE_INTERVAL)
+			if not waitIfActive(ALTERNATE_INTERVAL) then
+				return false
+			end
 		end
 	end
 
@@ -422,6 +482,9 @@ end
 
 local function invokeQueueUntilSuccess(label, argsList)
 	for attempt = 1, MAX_QUEUE_RETRIES do
+		if destroyed or isGlobalPaused then
+			return false
+		end
 		local ok, res = invokeQueueOnce(argsList)
 		print(string.format("[Queue] %s (試行 %d/%d) -> ok=%s, res=%s", label, attempt, MAX_QUEUE_RETRIES, tostring(ok), tostring(res)))
 
@@ -430,7 +493,9 @@ local function invokeQueueUntilSuccess(label, argsList)
 		end
 
 		if attempt < MAX_QUEUE_RETRIES then
-			task.wait(QUEUE_RETRY_INTERVAL)
+			if not waitIfActive(QUEUE_RETRY_INTERVAL) then
+				return false
+			end
 		end
 	end
 
@@ -445,6 +510,9 @@ local function isSelfDeadOrLowHp()
 end
 
 local function startPostMatchQueueSequence(sourceName, reasonData)
+	if destroyed or isGlobalPaused then
+		return
+	end
 	local now = os.clock()
 	if isQueueSequenceRunning or isConfirmingEnd or (now - lastQueueTriggerTime < QUEUE_TRIGGER_DEBOUNCE) then
 		return
@@ -465,7 +533,10 @@ local function startPostMatchQueueSequence(sourceName, reasonData)
 	print(string.format("[AutoFarm] %s 受信 (%s)：%.1f秒後に終了確認", sourceName, reasonText, END_CONFIRM_DELAY))
 
 	task.spawn(function()
-		task.wait(END_CONFIRM_DELAY)
+		if not waitIfActive(END_CONFIRM_DELAY) then
+			isConfirmingEnd = false
+			return
+		end
 
 		local xmasAlive = hasAnyXmasAlive()
 		local selfDead = isSelfDeadOrLowHp()
@@ -482,46 +553,42 @@ local function startPostMatchQueueSequence(sourceName, reasonData)
 		currentTarget = nil
 		trackedXmasRef = nil
 		xmasDetectedAt = nil
-		fixedGroundY = nil
-		isPreparingAttack = false
+		attackPhaseStartTime = nil
+		hasUsedFirstTagSkill = false
 		matchStartEquipDone = false
 
 		local char = player.Character
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		local root = char and char:FindFirstChild("HumanoidRootPart")
-		if root then
-			local groundY = getRawGroundYBelow(root.Position, char, root.Position.Y - 3.0)
-			endPhaseMoveAndLand(char, hum, root, groundY + 3.0)
-		end
+		setMoveState(char, hum, root, false)
 
 		print(string.format("[AutoFarm] 試合終了確定 → %.0f秒後に %s / rematch 交互送信開始", BOSS_SELECT_DELAY, BOSS_DIFFICULTY))
-		task.wait(BOSS_SELECT_DELAY)
+		local completed = false
+		repeat
+			if not waitIfActive(BOSS_SELECT_DELAY) then break end
+			invokeBossOrRematchAlternating()
+			if not waitIfActive(READY_AFTER_SUCCESS) then break end
+			invokeQueueUntilSuccess("ready", { "ready", true })
+			if not waitIfActive(GO_AFTER_READY) then break end
+			invokeQueueUntilSuccess("go", { "go", true })
+			print(string.format("[AutoFarm] go 送信完了 → %.0f秒後に Xmas ファーム再開", RESUME_AFTER_GO))
+			if not waitIfActive(RESUME_AFTER_GO) then break end
+			completed = true
+		until true
 
-		-- 1. boss("Xmas:Easy") と rematch を 0.7秒ごとに交互に送信
-		invokeBossOrRematchAlternating()
-
-		-- 2. どちらかが成功したら ready
-		task.wait(READY_AFTER_SUCCESS)
-		invokeQueueUntilSuccess("ready", { "ready", true })
-
-		-- 3. 14秒後に go
-		task.wait(GO_AFTER_READY)
-		invokeQueueUntilSuccess("go", { "go", true })
-		print(string.format("[AutoFarm] go 送信完了 → %.0f秒後に Xmas ファーム再開", RESUME_AFTER_GO))
-
-		-- 4. 5秒後にファーム再開
-		task.wait(RESUME_AFTER_GO)
 		currentTarget = nil
 		trackedXmasRef = nil
 		xmasDetectedAt = nil
-		fixedGroundY = nil
-		isPreparingAttack = false
+		attackPhaseStartTime = nil
+		hasUsedFirstTagSkill = false
 		matchStartEquipDone = false
 		lastArenaRef = nil
-		matchStartTime = os.clock()
 		pausedForQueue = false
 		isQueueSequenceRunning = false
-		print("[AutoFarm] Xmas ファーム再開！")
+		if completed then
+			matchStartTime = os.clock()
+			print("[AutoFarm] Xmas ファーム再開！")
+		end
 	end)
 end
 
@@ -562,19 +629,268 @@ task.spawn(function()
 	end
 end)
 
-print(string.format("[AutoFarm] 読み込み完了（%s / %s MeleeSwing %.2fs / Xmas出現後%.0f秒までdrop無視）", BOSS_DIFFICULTY, TARGET_WEAPON_NAME, KATANA_COOLDOWN, DROP_IGNORE_AFTER_XMAS))
+-- ▼ UI構築（Yubiwaファームと同じ操作感）
+local function buildUI()
+	local parentGui = player:FindFirstChildOfClass("PlayerGui")
+	if not parentGui then
+		return
+	end
+	local old = parentGui:FindFirstChild("XmasFloatUI")
+	if old then
+		old:Destroy()
+	end
 
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "XmasFloatUI"
+	gui.ResetOnSpawn = false
+	gui.Parent = parentGui
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(0, 260, 0, 164)
+	frame.Position = UDim2.new(0, 20, 0.5, -82)
+	frame.BackgroundColor3 = Color3.fromRGB(22, 25, 32)
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+
+	local atkBtn = Instance.new("TextButton")
+	atkBtn.Size = UDim2.new(0, 103, 0, 34)
+	atkBtn.Position = UDim2.new(0, 6, 0, 6)
+	atkBtn.BorderSizePixel = 0
+	atkBtn.Font = Enum.Font.GothamBold
+	atkBtn.TextSize = 11
+	atkBtn.Parent = frame
+	Instance.new("UICorner", atkBtn).CornerRadius = UDim.new(0, 7)
+
+	local moveBtn = Instance.new("TextButton")
+	moveBtn.Size = UDim2.new(0, 109, 0, 34)
+	moveBtn.Position = UDim2.new(0, 114, 0, 6)
+	moveBtn.BorderSizePixel = 0
+	moveBtn.Font = Enum.Font.GothamBold
+	moveBtn.TextSize = 11
+	moveBtn.Parent = frame
+	Instance.new("UICorner", moveBtn).CornerRadius = UDim.new(0, 7)
+
+	local closeBtn = Instance.new("TextButton")
+	closeBtn.Size = UDim2.new(0, 26, 0, 34)
+	closeBtn.Position = UDim2.new(1, -32, 0, 6)
+	closeBtn.BackgroundColor3 = Color3.fromRGB(145, 48, 56)
+	closeBtn.Text = "X"
+	closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	closeBtn.Font = Enum.Font.GothamBold
+	closeBtn.TextSize = 13
+	closeBtn.Parent = frame
+	Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 7)
+
+	local pauseBtn = Instance.new("TextButton")
+	pauseBtn.Size = UDim2.new(1, -12, 0, 34)
+	pauseBtn.Position = UDim2.new(0, 6, 0, 46)
+	pauseBtn.BorderSizePixel = 0
+	pauseBtn.Font = Enum.Font.GothamBold
+	pauseBtn.TextSize = 12
+	pauseBtn.Parent = frame
+	Instance.new("UICorner", pauseBtn).CornerRadius = UDim.new(0, 7)
+
+	local downBtn = Instance.new("TextButton")
+	downBtn.Size = UDim2.new(0, 44, 0, 32)
+	downBtn.Position = UDim2.new(0, 6, 0, 86)
+	downBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 78)
+	downBtn.BorderSizePixel = 0
+	downBtn.Text = "-"
+	downBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	downBtn.Font = Enum.Font.GothamBold
+	downBtn.TextSize = 16
+	downBtn.Parent = frame
+	Instance.new("UICorner", downBtn).CornerRadius = UDim.new(0, 7)
+
+	local heightLabel = Instance.new("TextLabel")
+	heightLabel.Size = UDim2.new(0, 148, 0, 32)
+	heightLabel.Position = UDim2.new(0, 56, 0, 86)
+	heightLabel.BackgroundColor3 = Color3.fromRGB(34, 38, 48)
+	heightLabel.BorderSizePixel = 0
+	heightLabel.TextColor3 = Color3.fromRGB(230, 236, 245)
+	heightLabel.Font = Enum.Font.GothamBold
+	heightLabel.TextSize = 12
+	heightLabel.Parent = frame
+	Instance.new("UICorner", heightLabel).CornerRadius = UDim.new(0, 7)
+
+	local upBtn = Instance.new("TextButton")
+	upBtn.Size = UDim2.new(0, 44, 0, 32)
+	upBtn.Position = UDim2.new(1, -50, 0, 86)
+	upBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 78)
+	upBtn.BorderSizePixel = 0
+	upBtn.Text = "+"
+	upBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	upBtn.Font = Enum.Font.GothamBold
+	upBtn.TextSize = 16
+	upBtn.Parent = frame
+	Instance.new("UICorner", upBtn).CornerRadius = UDim.new(0, 7)
+
+	local distDownBtn = Instance.new("TextButton")
+	distDownBtn.Size = UDim2.new(0, 44, 0, 32)
+	distDownBtn.Position = UDim2.new(0, 6, 0, 124)
+	distDownBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 78)
+	distDownBtn.BorderSizePixel = 0
+	distDownBtn.Text = "-"
+	distDownBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	distDownBtn.Font = Enum.Font.GothamBold
+	distDownBtn.TextSize = 16
+	distDownBtn.Parent = frame
+	Instance.new("UICorner", distDownBtn).CornerRadius = UDim.new(0, 7)
+
+	local distLabel = Instance.new("TextLabel")
+	distLabel.Size = UDim2.new(0, 148, 0, 32)
+	distLabel.Position = UDim2.new(0, 56, 0, 124)
+	distLabel.BackgroundColor3 = Color3.fromRGB(34, 38, 48)
+	distLabel.BorderSizePixel = 0
+	distLabel.TextColor3 = Color3.fromRGB(230, 236, 245)
+	distLabel.Font = Enum.Font.GothamBold
+	distLabel.TextSize = 12
+	distLabel.Parent = frame
+	Instance.new("UICorner", distLabel).CornerRadius = UDim.new(0, 7)
+
+	local distUpBtn = Instance.new("TextButton")
+	distUpBtn.Size = UDim2.new(0, 44, 0, 32)
+	distUpBtn.Position = UDim2.new(1, -50, 0, 124)
+	distUpBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 78)
+	distUpBtn.BorderSizePixel = 0
+	distUpBtn.Text = "+"
+	distUpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	distUpBtn.Font = Enum.Font.GothamBold
+	distUpBtn.TextSize = 16
+	distUpBtn.Parent = frame
+	Instance.new("UICorner", distUpBtn).CornerRadius = UDim.new(0, 7)
+
+	local function refresh()
+		atkBtn.Text = attackEnabled and "ATK : ON" or "ATK : OFF"
+		atkBtn.BackgroundColor3 = attackEnabled and Color3.fromRGB(36, 118, 84) or Color3.fromRGB(62, 66, 78)
+		atkBtn.TextColor3 = attackEnabled and Color3.fromRGB(235, 255, 245) or Color3.fromRGB(190, 195, 205)
+
+		moveBtn.Text = moveEnabled and "FLOAT : ON" or "FLOAT : OFF"
+		moveBtn.BackgroundColor3 = moveEnabled and Color3.fromRGB(42, 96, 156) or Color3.fromRGB(62, 66, 78)
+		moveBtn.TextColor3 = moveEnabled and Color3.fromRGB(235, 246, 255) or Color3.fromRGB(190, 195, 205)
+
+		pauseBtn.Text = isGlobalPaused and "ALL PAUSE : ON (停止中)" or "ALL PAUSE : OFF (稼働中)"
+		pauseBtn.BackgroundColor3 = isGlobalPaused and Color3.fromRGB(184, 108, 32) or Color3.fromRGB(52, 58, 70)
+		pauseBtn.TextColor3 = isGlobalPaused and Color3.fromRGB(255, 248, 232) or Color3.fromRGB(210, 216, 228)
+
+		heightLabel.Text = string.format("HEIGHT : %.1f", FLOAT_HEIGHT)
+		distLabel.Text = string.format("DIST : %.1f", KEEP_DISTANCE)
+	end
+	refresh()
+
+	atkBtn.MouseButton1Click:Connect(function()
+		attackEnabled = not attackEnabled
+		refresh()
+	end)
+
+	moveBtn.MouseButton1Click:Connect(function()
+		moveEnabled = not moveEnabled
+		if not moveEnabled then
+			local char = player.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			setMoveState(char, hum, root, false)
+		end
+		refresh()
+	end)
+
+	pauseBtn.MouseButton1Click:Connect(function()
+		isGlobalPaused = not isGlobalPaused
+		if isGlobalPaused then
+			pausedForQueue = false
+			isQueueSequenceRunning = false
+			local char = player.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			setMoveState(char, hum, root, false)
+		end
+		refresh()
+	end)
+
+	downBtn.MouseButton1Click:Connect(function()
+		FLOAT_HEIGHT = math.max(MIN_FLOAT_HEIGHT, FLOAT_HEIGHT - FLOAT_HEIGHT_STEP)
+		refresh()
+	end)
+
+	upBtn.MouseButton1Click:Connect(function()
+		FLOAT_HEIGHT = math.min(MAX_FLOAT_HEIGHT, FLOAT_HEIGHT + FLOAT_HEIGHT_STEP)
+		refresh()
+	end)
+
+	distDownBtn.MouseButton1Click:Connect(function()
+		KEEP_DISTANCE = math.max(MIN_KEEP_DISTANCE, KEEP_DISTANCE - KEEP_DISTANCE_STEP)
+		refresh()
+	end)
+
+	distUpBtn.MouseButton1Click:Connect(function()
+		KEEP_DISTANCE = math.min(MAX_KEEP_DISTANCE, KEEP_DISTANCE + KEEP_DISTANCE_STEP)
+		refresh()
+	end)
+
+	closeBtn.MouseButton1Click:Connect(function()
+		destroyed = true
+		isGlobalPaused = true
+		attackEnabled = false
+		moveEnabled = false
+		pausedForQueue = false
+		isQueueSequenceRunning = false
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		setMoveState(char, hum, root, false)
+		gui:Destroy()
+	end)
+
+	local dragging, dragStart, startPos
+	frame.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+			local delta = input.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end)
+end
+
+buildUI()
+
+print(string.format("[AutoFarm] 読み込み完了（%s / Anchorなし浮遊 / 合わせ技初回%.0f秒待ち）", BOSS_DIFFICULTY, TAG_SKILL_FIRST_DELAY))
+
+-- 物理ステップ直前に壁抜け維持
+RunService.Stepped:Connect(function()
+	if destroyed or isGlobalPaused or pausedForQueue or not moveEnabled or not isNoclipActive then
+		return
+	end
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum or hum.Health <= 0 then
+		return
+	end
+	applyNoclip(char, true)
+end)
+
+-- 浮遊移動・攻撃ループ（Yubiwaファーム方式）
 RunService.Heartbeat:Connect(function(dt)
+	if destroyed then
+		return
+	end
 	local char = player.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 
-	if not isAutoFarming or pausedForQueue or not char or not hum or not root or hum.Health <= 0 then
-		if root then
-			local groundY = fixedGroundY or getRawGroundYBelow(root.Position, char, root.Position.Y - 3.0)
-			endPhaseMoveAndLand(char, hum, root, groundY + 3.0)
-		end
-		isPreparingAttack = false
+	if isGlobalPaused or pausedForQueue or not char or not hum or not root or hum.Health <= 0 then
+		setMoveState(char, hum, root, false)
 		return
 	end
 
@@ -584,20 +900,19 @@ RunService.Heartbeat:Connect(function(dt)
 		currentTarget = nil
 		trackedXmasRef = nil
 		xmasDetectedAt = nil
-		fixedGroundY = nil
-		isPreparingAttack = false
+		attackPhaseStartTime = nil
+		hasUsedFirstTagSkill = false
 	end
 
 	if not currentTarget then
 		local nextUnit, nextArena = findNearestXmas(root.Position)
 		currentTarget = nextUnit
-		if currentTarget then
-			if currentTarget ~= trackedXmasRef then
-				trackedXmasRef = currentTarget
-				xmasDetectedAt = now
-				fixedGroundY = nil
-				print(string.format("[AutoFarm] Xmas 確認 → %.1f秒後に %s 接近開始", XMAS_START_DELAY, TARGET_WEAPON_NAME))
-			end
+		if currentTarget and currentTarget ~= trackedXmasRef then
+			trackedXmasRef = currentTarget
+			xmasDetectedAt = now
+			attackPhaseStartTime = nil
+			hasUsedFirstTagSkill = false
+			print(string.format("[AutoFarm] Xmas 確認 → %.1f秒後に %s 接近開始", XMAS_START_DELAY, TARGET_WEAPON_NAME))
 		end
 		if nextArena and nextArena ~= lastArenaRef then
 			lastArenaRef = nextArena
@@ -607,79 +922,84 @@ RunService.Heartbeat:Connect(function(dt)
 	end
 
 	if not currentTarget then
-		local groundY = getRawGroundYBelow(root.Position, char, root.Position.Y - 3.0)
-		endPhaseMoveAndLand(char, hum, root, groundY + 3.0)
+		setMoveState(char, hum, root, false)
 		return
 	end
 
-	-- Xmas 確認から 22秒間は移動・浮遊・壁貫通・攻撃を停止して待機（転送中バグ防止）
+	-- Xmas 確認から 22秒間は待機
 	if not xmasDetectedAt or (now - xmasDetectedAt < XMAS_START_DELAY) then
-		local groundY = getRawGroundYBelow(root.Position, char, root.Position.Y - 3.0)
-		endPhaseMoveAndLand(char, hum, root, groundY + 3.0)
+		setMoveState(char, hum, root, false)
 		return
+	end
+
+	-- 攻撃フェーズ開始時刻を記録（初回合わせ技の13秒待ち基準）
+	if not attackPhaseStartTime then
+		attackPhaseStartTime = now
 	end
 
 	local targetPos = getEnemyPos(currentTarget)
 	if not targetPos then
 		currentTarget = nil
-		isPreparingAttack = false
 		return
 	end
-
-	local groundY = getRawGroundYBelow(targetPos, char, targetPos.Y - 3.0)
-	fixedGroundY = groundY
-	local standY = groundY + 3.0
 
 	ensureWeaponEquipped(char, hum, now, true)
 
-	local flatDelta = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
-	local flatDist = flatDelta.Magnitude
+	-- ▼ 浮遊・一定距離キープ移動
+	if moveEnabled then
+		setMoveState(char, hum, root, true)
+		ensureHoverConstraints(char, root)
 
-	-- 攻撃準備中：着地・壁貫通解除して MeleeSwing
-	if isPreparingAttack then
-		endPhaseMoveAndLand(char, hum, root, standY)
-		root.CFrame = CFrame.lookAt(root.Position, Vector3.new(targetPos.X, root.Position.Y, targetPos.Z))
+		local flatVec = Vector3.new(root.Position.X - targetPos.X, 0, root.Position.Z - targetPos.Z)
+		local flatDist = flatVec.Magnitude
+		local dirXZ = flatDist > 1e-4 and flatVec.Unit or Vector3.new(0, 0, 1)
 
-		if now - attackPrepStartTime >= ATTACK_SETTLE_WAIT then
-			ensureWeaponEquipped(char, hum, now, false)
-			local latestPos = getEnemyPos(currentTarget)
-			if latestPos and (latestPos - root.Position).Magnitude <= ATTACK_RANGE then
-				if fireKatanaSwing(root, latestPos) then
-					lastAttackTime = now
-					if now - lastTagSkillTime >= TAG_SKILL_COOLDOWN then
-						tryCastTagSkill()
-					end
-				end
-			end
-			isPreparingAttack = false
+		local desiredFlatDist = flatDist
+		if math.abs(flatDist - KEEP_DISTANCE) > KEEP_DISTANCE_TOLERANCE then
+			desiredFlatDist = KEEP_DISTANCE
 		end
-		return
+
+		local ringPosXZ = Vector3.new(targetPos.X, 0, targetPos.Z) + dirXZ * desiredFlatDist
+		local goalPos = Vector3.new(ringPosXZ.X, targetPos.Y + FLOAT_HEIGHT, ringPosXZ.Z)
+		local delta = goalPos - root.Position
+		local dist = delta.Magnitude
+
+		if dist > 0.25 then
+			local step = math.min(dist, MOVE_SPEED * dt)
+			local nextPos = root.Position + delta.Unit * step
+			root.CFrame = CFrame.lookAt(nextPos, Vector3.new(targetPos.X, nextPos.Y, targetPos.Z))
+			local pushVel = delta.Unit * math.min(dist * 3, MOVE_SPEED)
+			root.AssemblyLinearVelocity = pushVel
+			if moveLinearVelocity then
+				moveLinearVelocity.Enabled = true
+				moveLinearVelocity.VectorVelocity = pushVel
+			end
+		else
+			root.CFrame = CFrame.lookAt(root.Position, Vector3.new(targetPos.X, root.Position.Y, targetPos.Z))
+			if moveLinearVelocity then
+				moveLinearVelocity.VectorVelocity = moveLinearVelocity.VectorVelocity * 0.5
+			end
+		end
+	else
+		setMoveState(char, hum, root, false)
 	end
 
-	-- Xmas に十分近づいて CT が明けていたら攻撃フェーズへ
-	if flatDist <= STOP_DISTANCE and (now - lastAttackTime >= KATANA_COOLDOWN) then
-		isPreparingAttack = true
-		attackPrepStartTime = now
-		endPhaseMoveAndLand(char, hum, root, standY)
-		root.CFrame = CFrame.lookAt(root.Position, Vector3.new(targetPos.X, root.Position.Y, targetPos.Z))
-		return
-	end
+	-- ▼ Katana 攻撃 & 合わせ技（初回のみ13秒待ち）
+	if attackEnabled and (targetPos - root.Position).Magnitude <= ATTACK_RANGE and (now - lastAttackTime >= KATANA_COOLDOWN) then
+		ensureWeaponEquipped(char, hum, now, false)
+		if fireKatanaSwing(root, targetPos) then
+			lastAttackTime = now
 
-	-- それ以外は Xmas にかなり近づく（浮遊・壁貫通ON）
-	beginPhaseMove(char, hum, root)
-	local dirXZ = flatDist > 0.01 and flatDelta.Unit or Vector3.zero
-	local approachGoal = Vector3.new(
-		targetPos.X - dirXZ.X * APPROACH_OFFSET,
-		groundY + FLOAT_HEIGHT,
-		targetPos.Z - dirXZ.Z * APPROACH_OFFSET
-	)
+			local tagReady
+			if not hasUsedFirstTagSkill then
+				tagReady = (now - attackPhaseStartTime) >= TAG_SKILL_FIRST_DELAY
+			else
+				tagReady = (now - lastTagSkillTime) >= TAG_SKILL_COOLDOWN
+			end
 
-	local moveDelta = approachGoal - root.Position
-	local moveDist = moveDelta.Magnitude
-	if moveDist > 0.01 then
-		local step = math.min(moveDist, MOVE_SPEED * dt)
-		local nextPos = root.Position + moveDelta.Unit * step
-		local lookAtPos = Vector3.new(targetPos.X, nextPos.Y, targetPos.Z)
-		root.CFrame = CFrame.lookAt(nextPos, lookAtPos)
+			if tagReady then
+				tryCastTagSkill()
+			end
+		end
 	end
 end)
